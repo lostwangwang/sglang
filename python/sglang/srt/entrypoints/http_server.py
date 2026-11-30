@@ -1888,14 +1888,17 @@ async def openai_v1_completions(request: CompletionRequest, raw_request: Request
 
 @app.post("/v1/chat/completions", dependencies=[Depends(validate_json_request)])
 async def openai_v1_chat_completions(
-    request: ChatCompletionRequest, raw_request: Request
+    request: ChatCompletionRequest, # 解析后的请求体, 自动Pydantic校验，对应OpenAI ChatCompletion入参
+    raw_request: Request # FastAPI原生原始Request对象，可以拿到header、ip、连接状态等底层信息
 ):
     """OpenAI-compatible chat completion endpoint."""
     return model_json_response(
+        # 从app全局状态拿到openai_serving_chat实例，调用handle_request处理对话请求
+        # await: 异步等待handle_request返回结果，返回结果是一个字典，包含OpenAI兼容的响应数据
         await raw_request.app.state.openai_serving_chat.handle_request(
             request, raw_request
         )
-    )
+    ) # 将handle_request返回的结果包装成标准JSON响应返回给调用方
 
 
 @app.post(
