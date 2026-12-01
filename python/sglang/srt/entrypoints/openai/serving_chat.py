@@ -1267,11 +1267,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     "Please set stream=false when using return_meta_info=true."
                 )
 
+        # 核心模块1: 处理Messages
+        # 判断是否为多模态模型
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
+        # 处理消息并应用聊天模板，返回处理后的消息和相关信息, prompt_ids
         processed_messages = self._process_messages(request, is_multimodal)
         # Build sampling parameters
+        # 第二个模块: 构建采样参数
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
             model_generation_config=self.default_sampling_params,
@@ -1285,6 +1289,7 @@ class OpenAIServingChat(OpenAIServingBase):
             sampling_params, processed_messages.reasoning_end_token_ids
         )
 
+        # 第三个模块: 确定模型输入形式
         # Handle single vs multiple requests
         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
             processed_messages, is_multimodal
@@ -1309,6 +1314,7 @@ class OpenAIServingChat(OpenAIServingBase):
         img_max_dynamic_patch, vid_max_dynamic_patch = _extract_max_dynamic_patch(
             request
         )
+        # 第四个核心模块：构建 GenerateReqInput
         adapted_request = GenerateReqInput(
             **prompt_kwargs,
             image_data=processed_messages.image_data,

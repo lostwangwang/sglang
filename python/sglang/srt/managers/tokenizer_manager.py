@@ -722,17 +722,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.crash_dump_folder = get_observability().crash_dump_folder
 
         # Init model config
-        self.init_model_config()
+        self.init_model_config() # 初始化模型参数
         self._validate_cuda_vmm_feature_transport_support()
 
         # Initialize tokenizer and multimodalprocessor
-        self.init_tokenizer_and_processor()
+        self.init_tokenizer_and_processor() # 初始化tokenizer或processor(纯语言就是tokenizer，多模态就是processor)
 
         # Init inter-process communication
-        self.init_ipc_channels(port_args)
+        self.init_ipc_channels(port_args) # 把通信信道架好，之后好联络
 
         # Init running status
-        self.init_running_status()
+        self.init_running_status() # 把运行状态准备好。
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -754,7 +754,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.init_canary_info_hook()
 
         # Init request dispatcher
-        self.init_request_dispatcher()
+        self.init_request_dispatcher() # 请求发放器初始化，将到达的请求按照请求类型用不同的函数处理
 
         # Init the CUDA IPC transport for GPU-resident embedding overrides
         self.init_positional_embeds_transport()
@@ -890,10 +890,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_running_status(self):
         # Request states
-        self.rid_to_state: Dict[str, ReqState] = {}
+        self.rid_to_state: Dict[str, ReqState] = {} # request_id -> ReqState
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
-        self.event_loop = None
-        self.asyncio_tasks = set()
+        self.event_loop = None # tokenizer的事件循环
+        self.asyncio_tasks = set() # 事件循环里在跑的任务集合
         # Keep pending LoRA release tasks alive.
         self._lora_release_tasks = set()
 
@@ -903,7 +903,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.last_receive_tstamp = real_time()
 
         # Session
-        self.session_futures = {}  # session_id -> asyncio event
+        self.session_futures = {}  # session_id -> asyncio event 与用户的会话，异步接收事件
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
@@ -1101,6 +1101,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # 启动后台处理循环
         self.auto_create_handle_loop()
 
         # Normalize the request
@@ -1118,11 +1119,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self._validate_routed_dp_rank(obj)
 
+        # 初始化请求状态
         self._init_req_state(obj, request)
         request_states = {
             rid: self.rid_to_state[rid]
             for rid in ([obj.rid] if obj.is_single else obj.rid)
         }
+
+        # 请求暂停和并发控制
+        # 标记当前请求正在等待暂停门控。
         for state in request_states.values():
             state.waiting_at_pause_gate = True
         try:
@@ -1132,6 +1137,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # Log the request
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
+            # 异步条件变量（Condition Variable）
+            # 如果服务没有暂停，当前请求可以继续执行。
+            # 如果服务处于暂停状态，请求异步等待。
             async with self.is_pause_cond:
                 await self.is_pause_cond.wait_for(lambda: not self.is_pause)
                 for state in request_states.values():
@@ -1145,6 +1153,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await self._validate_and_resolve_lora(obj)
 
                 # Tokenize the request and send it to the scheduler
+                # 最核心的部分：Tokenization
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
                     state = self.rid_to_state[obj.rid]
@@ -4702,6 +4711,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        """
+        Initialize the request state for a new request.
+        """
         created_time = obj.received_time
 
         external_trace_header = None
