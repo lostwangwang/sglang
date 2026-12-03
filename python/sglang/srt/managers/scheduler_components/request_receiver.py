@@ -97,78 +97,147 @@ class SchedulerRequestReceiver:
     def close(self) -> None:
         pass
 
+    # 标记当前函数属于 Scheduler 的请求接收阶段
     @scheduler_stage_method(SCHEDULER_STAGE_RECV_REQUESTS)
     def recv_requests(
-        self, local_reqs: Optional[List[AbortReq]] = None
+        self, 
+        # Scheduler 本地生成的中止请求列表，默认为 None
+        local_reqs: Optional[List[AbortReq]] = None
     ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]]:
         """Receive results at tp_rank = 0 and broadcast it to all other TP ranks.
 
         local_reqs are aborts the caller decided on this rank; they ride the
         same broadcast as the pulled requests.
+        在 tp_rank = 0 的进程中接收请求，
+        然后将请求广播给其他 TP Rank。
+
+        local_reqs 是调用者在当前 rank 上生成的中止请求，
+        它们会与接收到的外部请求一起广播。
         """
+        # 调用真正负责请求接收和广播的内部函数
         return self._recv_requests(local_reqs)
 
     def _recv_requests(self, local_reqs: Optional[List[AbortReq]]) -> List:
+        # 1. 执行可选的脚本化调度 Hook
+        # 具体用途需要结合 Hook 的定义确认
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.step()
-
+        # 2. 判断本轮是否需要接收请求
         if self.recv_skipper is not None:
+            # 获取上一轮执行的 Batch
+            # 根据上一轮 Batch 等状态判断是否继续接收请求
             if not self.recv_skipper.handle(self.get_last_batch()):
+                # 本轮跳过请求接收，直接返回空列表
                 return []
 
-        recv_reqs = self._recv_and_broadcast(local_reqs)
+        # ==============================
+        # 3. 接收请求并广播（核心逻辑）
+        # ==============================
 
+        # 接收外部请求，并处理本地生成的中止请求
+        # 多卡场景下还需要将请求广播给其他 Rank
+        recv_reqs = self._recv_and_broadcast(local_reqs)
+        # 4. 完成共享内存特征的相关处理
+        # 主要涉及通过共享内存传输的特征数据
         self._finalize_shm_features(recv_reqs)
 
+        # 5. 返回接收到的请求列表
         return recv_reqs
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
+        # 1. 拉取原始请求（核心）
+        # 从请求接收端获取外部发送过来的请求
         recv_reqs = self._pull_raw_reqs()
         # Drawn on the first stage's leader, before any other rank sees the requests.
+        # 2. 为相关请求生成 filler seeds
+        # 在流水线并行的第一个阶段执行
+        # 保证在其他 rank 获得请求之前完成该操作
         if recv_reqs is not None and get_parallel().pp_rank == 0:
             _draw_filler_seeds(recv_reqs)
 
+        # 3. 可选的输入控制机制
+        # 对接收到的请求进行进一步处理
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
+        # 4. 跨 Rank 广播请求
+        # 同时处理 Scheduler 本地生成的中止请求
+        # 使相关并行进程获得一致的请求信息
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
+        # 5. 解除 Pickle Wrapper 封装
+        # 在流水线并行的第一个阶段执行
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
 
+        # 6. 执行多模态输入接收相关处理
+        # 返回处理完成的请求列表
         return self._apply_mm_receiver(recv_reqs)
 
     def _pull_raw_reqs(self) -> Optional[List]:
+        # 判断当前 Scheduler 是否位于流水线并行的第一个阶段
+        # 单卡推理时，pp_rank = 0
         if get_parallel().pp_rank == 0:
+            # 只允许指定的 Attention TP 和 CP rank
+            # 直接从 Tokenizer Manager 接收请求
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+                # 保存本轮接收到的所有请求
                 recv_reqs = []
 
                 # Rust ringbuffer backend: drain the in-process ring fed by the
                 # embedded Rust TokenizerManager instead of a zmq socket. Same
                 # non-blocking, msgpack-decoded contract as the zmq path below.
+                # ==============================
+                # 1. Rust Server 接收方式
+                # ==============================
+
+                # 如果使用 Rust Server 模式，
+                # 则从进程内的 ringbuffer（环形缓冲区）读取请求，
+                # 而不是通过 ZeroMQ Socket 接收
                 if self.rust_server_mode:
                     recv_reqs.extend(
                         self.recv_from_tokenizer.drain(self.max_recv_per_poll)
                     )
                     return recv_reqs
 
+                # ==============================
+                # 2. ZeroMQ 接收方式（当前重点）
+                # ==============================
+
+                # 循环接收当前已经到达的请求
                 while True:
                     try:
+                        # 判断本轮接收的请求数量是否达到上限
                         if self.recv_limit_reached(len(recv_reqs)):
                             break
+                        # 通过 ZeroMQ Socket 非阻塞地接收请求
+                        # 如果当前没有可接收的消息，不会一直等待
                         recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
                     except zmq.ZMQError:
+                        # 当非阻塞接收没有可用消息时，
+                        # 通常会抛出 zmq.Again（ZMQError 的子类）
+                        # 这里也会捕获其他 ZMQError
+                        # 结束本轮请求接收
                         break
+                    # 将成功接收到的请求加入列表
                     recv_reqs.append(recv_req)
             else:
+                # 当前 rank 不负责直接接收外部请求
+                # 后续通过广播获得请求
                 recv_reqs = None
+        # ==============================
+        # 3. 流水线并行的后续阶段
+        # ==============================
         else:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+                # 计算当前 Attention DP 分组对应的 rank 偏移量
                 dp_offset = (
                     get_parallel().attn_dp_rank
                     * get_parallel().attn_cp_size
                     * get_parallel().attn_tp_size
                 )
+                # 通过点对点通信，
+                # 从上一个 Pipeline Parallel 阶段接收请求
                 recv_reqs = point_to_point_pyobj(
                     [],
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
@@ -177,7 +246,9 @@ class SchedulerRequestReceiver:
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
                 )
             else:
+                # 当前 rank 不负责直接接收上一阶段的请求
                 recv_reqs = None
+        # 返回接收到的请求列表，或者 None
         return recv_reqs
 
     def _broadcast_reqs_across_ranks(

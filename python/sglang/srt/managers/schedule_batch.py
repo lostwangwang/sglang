@@ -424,6 +424,8 @@ class ReqKvInfo:
         self.window_evict_floor = extend_end
 
     def reset_for_retract(self) -> None:
+        """
+        当请求被撤回时，需要重置部分调度和缓存状态。"""
         """A retracted request, its row already released, starts over: the tree
         prefix, the committed length and the mamba state are reset."""
         assert not self.holds_kv, "expect it is already released"
@@ -500,9 +502,13 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
     ):
         # Input and output info
+        # 请求的唯一标识
         self.rid = rid
+        # 缓存请求标识，包含请求 ID 和尝试次数
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
+        # 原始输入 Token IDs
         self.origin_input_ids = origin_input_ids
+        # 多模态填充之前的输入 Token IDs
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded
             if origin_input_ids_unpadded
@@ -512,12 +518,15 @@ class Req(ReqDllmMixin):
         # refresh_fill_ids infers how many output tokens are already in
         # full_untruncated_fill_ids from lengths alone, so in-place rewrites
         # that preserve length would silently corrupt fill_ids.
+        # 已经生成的输出 Token IDs
         self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
         # extend_end, never mutates this array's length.
+        # 完整的、未截断的输入与输出序列
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
+        # 本轮 Extend 的结束位置
         self.extend_end: Optional[int] = None
         self.dllm_initialized: bool = False
 
@@ -534,6 +543,7 @@ class Req(ReqDllmMixin):
         self.decision_layout = decision_layout
 
         # For req-level memory management
+        # 请求级别的内存管理
         self.kv = ReqKvInfo()
 
         # Full-KV-derived boundary whose SWA window should be inserted after
@@ -562,9 +572,11 @@ class Req(ReqDllmMixin):
 
         # The request clips its limits in place; the incoming params stay as
         # received, since pipeline stages relay them onward.
+        # 对传入的采样参数进行浅拷贝
         sampling_params = copy.copy(sampling_params)
         # Only custom logit processors read "__req__", and the reference is weak
         # so the request still dies by refcount.
+        # 如果使用自定义 Logit Processor
         if custom_logit_processor is not None and isinstance(
             sampling_params.custom_params, dict
         ):
@@ -606,12 +618,15 @@ class Req(ReqDllmMixin):
 
         # Check finish
         self.tokenizer = None
+        # 请求结束的原因
         self.finished_reason: Optional[BaseFinishReason] = None
         # finished position (in output_ids), used when checking stop conditions with speculative decoding
+        # 输出序列中的实际结束位置
         self.finished_len = None
         # With ignore_eos: the finished_len its first stop token would have set. Reported, never trimmed.
         self.ignored_stop_token_len: Optional[int] = None
         # Whether this request has finished output
+        # 请求输出是否已经完成的相关状态
         self.finished_output = None
         # Set by exit_ledger (CI only).
         self.exit_via: Optional[str] = None
@@ -621,8 +636,11 @@ class Req(ReqDllmMixin):
         # If we want to abort the request in the middle of the event loop,
         # call request_finish instead of finish_outside_step.
         # Note: We should never set finished_reason in the middle, the req will get filtered and never respond
+        # 请求在下一次提交时结束的原因
         self.to_finish: Optional[BaseFinishReason] = None
+        # 是否流式输出
         self.stream = stream
+        # 模型 EOS Token IDs
         self.eos_token_ids = eos_token_ids
         self.vocab_size = vocab_size
         self.priority = priority
@@ -639,12 +657,17 @@ class Req(ReqDllmMixin):
         # Prefix info
         # Tokens [0, prefix_len) are already in the row, or, before allocation,
         # on the path to last_node; the next extend starts at prefix_len.
+        # 已经位于缓存行中或匹配到缓存路径的前缀长度
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
+        # 匹配到的设备侧缓存节点
         self.last_node: Any = None
+        # Host 侧缓存节点
         self.last_host_node: Any = None
+        # 最佳匹配节点
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
+        # Host 侧缓存命中的长度
         self.host_hit_length = 0
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
@@ -657,10 +680,12 @@ class Req(ReqDllmMixin):
         # capped at the max allowed prefix. Set during prefix matching at schedule
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
+        # 总缓存前缀匹配长度
         self.num_matched_prefix_tokens = 0
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
+        # Storage 侧预取命中的长度
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
         # FULL host-hit tokens actually spliced to device by init_load_back at
@@ -673,6 +698,7 @@ class Req(ReqDllmMixin):
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
+        # 请求持有的缓存树锁
         self.lock: Optional[TreeLock] = None
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
@@ -690,22 +716,28 @@ class Req(ReqDllmMixin):
 
         # The launched steps carrying this request whose results are not
         # processed yet.
+        # 已经启动，但尚未处理结果的执行步数
         self.inflight_steps = 0
 
         # For retraction
+        # 请求是否被撤回
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
+        # 请求是否曾经被撤回过
         self.retracted_stain = False
 
         self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
 
         # Incremental streamining
+        # 已经发送的输出 Token 偏移量
         self.send_token_offset: int = 0
         # Whether the DetokenizeHeader went out, so the detokenizer holds its state.
+        # 是否已经发送 DetokenizeHeader
         self.detokenize_header_sent = False
         # TODO (Byron): send_output_token_logprobs_offset and send_token_offset can be different in disaggregation mode
         # because the decode server does not have the first output token logprobs
+        # 已经发送的输出 Token Logprob 偏移量
         self.send_output_token_logprobs_offset: int = 0
 
         # Logprobs (arguments)
@@ -804,6 +836,7 @@ class Req(ReqDllmMixin):
         self.spec_cap_lens_histogram: List[int] = []
 
         # The number of times this request has been retracted / preempted.
+        # 请求被撤回的次数
         self.retraction_count = 0
         self.retraction_mb_id = None
 
@@ -924,7 +957,10 @@ class Req(ReqDllmMixin):
 
     @property
     def seqlen(self) -> int:
-        """Get the current sequence length of the request."""
+        """
+        Get the current sequence length of the request.
+        获取当前序列长度
+        """
         return len(self.origin_input_ids) + len(self.output_ids)
 
     @property
@@ -1146,13 +1182,18 @@ class Req(ReqDllmMixin):
 
     @property
     def extend_len(self) -> int:
+        """
+        获取本轮需要 Extend 的长度
+        """
         return self.extend_end - self.prefix_len
 
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 
     def refresh_fill_ids(self) -> None:
-        """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
+        """
+        维护完整 Token 序列
+        Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
         appending only the new output tokens.
 
         Falls back to a full rebuild when the in-place append is invalid:
@@ -1161,6 +1202,7 @@ class Req(ReqDllmMixin):
         - lengths disagree: fresh req (array still empty), retraction
           (output_ids reset to empty), or set_finish_with_abort (origin
           replaced by a 1-token stub).
+        
         """
         n_have_output = len(self.full_untruncated_fill_ids) - len(self.origin_input_ids)
         if (
@@ -1178,11 +1220,15 @@ class Req(ReqDllmMixin):
         *,
         defer_cow_slot: bool = False,
     ):
+        """
+        准备下一轮输入
+        """
+        # 1. 刷新完整输入序列
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
         else:
             self.refresh_fill_ids()
-
+        # 2. 获取完整序列长度
         input_len = len(self.full_untruncated_fill_ids)
 
         # Streaming sessions reuse committed KV from the session slot, so
@@ -1203,7 +1249,9 @@ class Req(ReqDllmMixin):
 
         # Pass the full array with a raw-token cap (limit) instead of slicing,
         # avoiding an O(context) copy per prefill-batch build.
+        # 3. 获取用于缓存匹配的 Token IDs
         token_ids_to_match = self.full_untruncated_fill_ids
+        # 4. 计算允许匹配的最大前缀长度
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
         # Disable prefix caching when embed overrides are present: same token IDs
@@ -1211,7 +1259,7 @@ class Req(ReqDllmMixin):
         if self.positional_embed_overrides is not None:
             token_ids_to_match = array("q")
             key_limit = None
-
+        # 5. 进行 KV Cache 前缀匹配
         if tree_cache is not None:
             if cow_mamba is None:
                 cow_mamba = tree_cache.supports_mamba()
@@ -1541,10 +1589,15 @@ class Req(ReqDllmMixin):
             return
 
     def reset_for_retract(self):
+        """
+        模型每次产生新的 Token 后，系统需要判断是否已经满足停止条件。
+        """
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
-        self.retraction_count += 1
+            # 累计撤回次数
 
+        self.retraction_count += 1
+        # 重置缓存匹配状态
         self.prefix_len = 0
         self.routed_experts = None
         self.indexer_topk = None
@@ -1553,7 +1606,9 @@ class Req(ReqDllmMixin):
         self.num_matched_prefix_tokens = 0
         self.lock = None
         self.swa_branching_seqlen = None
+        # 重置 Extend 状态
         self.extend_end = None
+        # 标记请求已被撤回
         self.is_retracted = True
         self.retracted_stain = True
         self.input_token_logprobs = None
@@ -1563,9 +1618,11 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        # 重置计算状态
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
+        # 当前请求的 Extend / Decode Batch 索引
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
 
@@ -1574,6 +1631,7 @@ class Req(ReqDllmMixin):
         # output_ids will have no use, but will lead to wrong size cache indexes.
         # Therefore, we discard the generated output_ids and restart prefill and generation
         # to ensure shape consistency in KV cache.
+        # 特殊情况：直接输入 Embedding
         if self.input_embeds is not None:
             self.output_ids = array("q")
             self.ignored_stop_token_len = None

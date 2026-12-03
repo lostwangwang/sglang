@@ -2021,6 +2021,7 @@ class Scheduler(
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
             [
+                # 普通文本生成请求
                 (TokenizedGenerateReqInput, self.handle_generate_request),
                 (TokenizedEmbeddingReqInput, self.handle_embedding_request),
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
@@ -2237,40 +2238,69 @@ class Scheduler(
 
     @DynamicGradMode()
     def event_loop_normal(self):
-        """A normal scheduler loop."""
+        """
+        A normal scheduler loop.
+        普通调度模式的事件循环
+        """
+
+        # Scheduler 持续运行, 直到服务关闭
         while True:
-            
+            # 判断是否需要优雅退出
             if self.gracefully_exit:
                 break
+
+            # 更新调度循环的迭代次数
             self.increment_scheduler_iterations()
 
+            # 处理弹性扩缩容相关逻辑
             self.tick_elastic_scale()
 
             # Receive requests
+            # ==========================
+            # 1. 接收并处理外部请求
+            # ==========================
             self.ingest_requests()
+            # 如果 Scheduler 处于暂停状态
             if self.pause_state.paused:
+                # 记录暂停时的调度器状态
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
             # Get the next batch to run
+            # ==========================
+            # 2. 决定下一轮执行哪个 Batch
+            # ==========================
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
+            # 更新持续运行的 Batch
             self.running_batch = plan.running_batch
+            # 获取本轮真正需要执行的 Batch
             batch = plan.batch_to_run
+            # 保存当前 Batch，方便调试
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
+            # ==========================
+            # 3. 执行模型推理
+            # ==========================
             if batch:
                 result = self.run_batch(batch)
+                # ==========================
+                # 4. 处理模型推理结果
+                # ==========================
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states.
+                # 没有需要执行的 Batch
                 self._sched_idled = True
+                # 执行空闲状态下的检查与维护
                 self.on_idle()
 
             # Update last_batch
+            # 保存本轮执行的 Batch，供下一轮调度使用
             self.last_batch = batch
+            # 检查调度器内部状态是否满足约束
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
     @DynamicGradMode()
@@ -2389,82 +2419,197 @@ class Scheduler(
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
+        接收并广播输入请求，然后按照顺序处理请求。
+
+        stop_at_pause:
+            如果为 True，遇到第一个暂停请求时，
+            保留该暂停请求以及它后面的所有输入，
+            直到调用者到达合适的调度边界。
+
+        即使请求处理暂停，每轮仍然可以接收和广播输入，
+        保证各个 rank 保留相同的待处理请求序列。
+
+        返回值：
+            本轮接收到的所有请求，包括暂时保留、
+            尚未处理的请求，供流水线并行阶段继续转发。
         """
+        # 1. 处理 UOCR 运行时释放的请求
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
+            # 前序文档窗口的 KV Cache 被释放后，
+            # 某些等待中的文档窗口请求可以继续执行
             released = self.uocr_runtime.released
+            # 使用 list() 创建快照，避免遍历原集合时
+            # 原集合发生变化
             for req in list(released):
+                # 将释放出来的请求重新加入调度队列
                 self._add_request_to_queue(req)
+        # 保存 Scheduler 本地生成的控制请求
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # 2. 检查是否存在需要中止的超时请求
         if (
+            # 当前没有因为暂停而保留输入请求
             not self.pause_state.holds_inputs()
+            # 当前是 Pipeline Parallel 的第一个阶段
             and get_parallel().pp_rank == 0
+            # 当前是 Attention Tensor Parallel 的第一个 rank
             and get_parallel().attn_tp_rank == 0
+            # 当前是 Attention Context Parallel 的第一个 rank
             and get_parallel().attn_cp_rank == 0
         ):
+            # 检查超时请求，生成相应的中止请求
+            # 限制指定 rank 执行，避免重复生成控制请求
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
+
+        # ==============================
+        # 3. 接收请求（重点）
+        # ==============================
+
+        # 通过 RequestReceiver 接收输入请求
+        # 同时传入本地生成的超时中止请求
+        # 多卡场景下还涉及请求的广播
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        # ==============================
+        # 4. 根据暂停状态筛选可处理的请求
+        # ==============================
+
+        # 根据当前暂停状态以及 stop_at_pause 参数，
+        # 决定哪些请求可以在本轮进行处理
+        # 需要暂缓处理的请求由 pause_state 管理
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
-
+        # 如果本轮存在可处理的请求
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
+            # 将成功接收、广播请求的相关耗时
+            # 计入 Scheduler 的活跃时间统计
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+        # ==============================
+        # 5. 处理输入请求（重点）
+        # ==============================
+
+        # 根据不同的请求类型，调用对应的处理逻辑
+        # 例如生成请求、Embedding 请求、中止请求等
         self.process_input_requests(recv_reqs)
+        # 返回本轮接收到的请求
+        # 注意：不是筛选后的 recv_reqs
         return received_reqs
 
+    # 标记 Scheduler 当前处于请求处理阶段
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
+        """
+        process_input_requests() 是 Scheduler 的请求分发入口。
+        这个函数负责判断接收到的请求属于什么类型，并交给对应的处理函数。
+        """
+        # 获取当前单调时钟时间
         now = time.monotonic()
+        # 检查是否存在需要回收的 Session
         self.session_controller.maybe_reap(now)
 
+        # 遍历本轮接收到的所有请求
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
+            # ==============================
+            # 1. 恢复 CUDA IPC 传输的数据
+            # ==============================
+
+            # 必须在任何提前退出逻辑之前执行，
+            # 确保每个请求能够释放对应的 CUDA IPC 池槽位
             for tokenized_req in self._tokenized_requests(recv_req):
+                # 如果请求包含位置嵌入覆盖数据
                 if tokenized_req.positional_embed_overrides is not None:
+                    # 在当前 GPU 上恢复相关数据
                     tokenized_req.positional_embed_overrides.reconstruct(
                         get_device().gpu_id
                     )
-
+            # ==============================
+            # 2. 处理多模态特征
+            # ==============================
+            # 保存 CUDA VMM 特征恢复过程中出现的错误
             vmm_errors = None
+            # 如果多模态特征使用 CUDA VMM 传输机制
             if get_mm().mm_feature_transport == "cuda_vmm":
+                # 恢复多模态输入，并记录可能出现的错误
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
+            # ==============================
+            # 3. 处理健康检查请求
+            # ==============================
+
+            # 如果当前请求是健康检查请求，
+            # 并且 Scheduler 当前并非完全空闲
             # Skip health check when server is busy — ongoing requests already carry health info.
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
             ):
+                # 记录该健康检查请求对应的 HTTP Worker IPC 信息
+                # 服务器繁忙时，正在执行的请求已经能够提供健康信息
                 self.return_health_check_ipcs.append(
                     getattr(recv_req, "http_worker_ipc", None)
                 )
                 continue
+                
+            # ==============================
+            # 4. 处理多模态输入恢复错误
+            # ==============================
 
+            # 如果存在 CUDA VMM 输入恢复错误
             if vmm_errors is not None and any(vmm_errors):
+                # 通过专门的多模态请求处理路径进行分发
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                # 不再进入普通请求分发路径
                 continue
-
+            # 普通文本生成请求如何转换成 Req、如何进入 waiting_queue
+            # ==============================
+            # 5. 请求分发（核心逻辑）
+            # ==============================
+            # 根据 recv_req 的类型，
+            # 调用对应的请求处理函数
             output = self._request_dispatcher(recv_req)
+            # 如果请求处理函数没有返回即时结果，
+            # 尝试生成 Rust 控制请求的确认响应
             if output is None:
                 output = self._rust_control_ack(recv_req)
+            # ==============================
+            # 6. 返回控制请求的处理结果
+            # ==============================
+
+            # 如果存在需要立即返回的结果
             if output is not None:
+                # 多阶段流水线并行下，
+                # 某些控制请求需要所有阶段执行完毕
                 if get_parallel().pp_size > 1 and isinstance(
                     output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
                 ):
                     # Answered by the first stage once every stage has run it.
+                    # 汇总流水线各阶段的处理结果，
+                    # 最终由第一个阶段进行响应
                     self._pp_pass_verdict(output, recv_req)
                 else:
+                    # 直接发送控制请求的处理结果
                     self.send_control_output(output, recv_req)
 
+        # ==============================
+        # 7. 检查待处理的辅助任务
+        # ==============================
         self.flush_wrapper.check_pending()
+        # 检查尚未完成的 flush 相关操作
+        # 检查外部语料库是否存在待完成的加载任务
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
 
+        # ==============================
+        # 8. 处理运行时 PD 角色切换
+        # ==============================
         # A runtime PD role switch rebuilt the disaggregation structures for a new
         # role. The response has already been sent above; now break out of the
         # current (old-role) event loop so the supervisor can re-dispatch.
+        # 如果开启了 Prefill / Decode 角色动态切换，
+        # 并且当前事件循环需要重新启动
         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
             self._event_loop_should_restart = False
             raise role_switch.PdRoleSwitchRestart()
@@ -3440,12 +3585,22 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        """
+        recv_req:Tokenizer Manager 发送过来的已分词生成请求
+        """
+        # 创建上下文管理器，用于统一管理资源清理
         with ExitStack() as mm_cleanup:
+            # 判断请求是否包含对应类型的多模态输入
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
             ):
+                # 遍历所有多模态输入项，例如图像、视频等
                 for item in recv_req.mm_inputs.mm_items:
+                    # 注册资源清理回调函数
+                    # 注意：此时只是注册，并没有立即执行
+                    # 退出 with 代码块时才会调用
                     mm_cleanup.callback(item.release_transport_proxies)
+            # 真正处理生成请求（核心逻辑）
             self._handle_generate_request(
                 recv_req, mm_cleanup, mm_input_error=mm_input_error
             )
@@ -3457,38 +3612,54 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        """
+        这个函数主要做三件事情：构造请求、检查请求、提交请求
+        recv_req: 已分词的生成请求
+        mm_cleanup: 上下文管理器，用于统一管理资源清理
+        mm_input_error: 多模态输入错误信息
+        """
         # Route: normal request / session request / session-not-found
+        # 获取传统会话机制中的 session ID
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
         )
+        # 设置默认的 PD 分离 bootstrap 端口
         if recv_req.bootstrap_port is None:
             recv_req.bootstrap_port = get_disagg().disaggregation_bootstrap_port
         # Radix-native sessions use only the top-level session_id.
+        # 判断是否使用基于 Radix Cache 的原生会话机制
         radix_native_session = (
             recv_req.session_id is not None and self.enable_session_radix_cache
         )
 
         if session_id is None or radix_native_session:
             # Normal non-session request, or a radix-native session request
+            # 如果直接传入的是 Embedding，而不是 Token ID
             if recv_req.input_embeds is not None:
                 # Generate fake input_ids based on the length of input_embeds
+                # 获取输入序列长度
                 seq_length = len(recv_req.input_embeds)
+                # 创建占位用的 input_ids
                 recv_req.input_ids = array("q", [1]) * seq_length
-
+            # 判断是否使用 Beam Search
             is_beam = BeamCoordinator.request_beam_width(recv_req) > 1
+            # 创建 Scheduler 内部的生成请求
             req = self._create_generation_req(
                 recv_req,
                 recv_req.rid,
                 recv_req.input_text,
                 recv_req.input_ids,
                 recv_req.sampling_params,
+                # 是否返回 Token 的对数概率
                 return_logprob=recv_req.return_logprob,
                 top_logprobs_num=recv_req.top_logprobs_num,
                 token_ids_logprob=recv_req.token_ids_logprob,
                 return_sampling_mask=recv_req.return_sampling_mask,
                 sampling_logprobs_mode=recv_req.sampling_logprobs_mode,
                 return_flat_raw_top_logprobs=recv_req.return_flat_raw_top_logprobs,
+                # 是否流式输出
                 stream=recv_req.stream,
+                # LoRA 适配器 ID
                 lora_id=recv_req.lora_id,
                 session_id=recv_req.session_id,
                 input_embeds=recv_req.input_embeds,
@@ -3500,6 +3671,7 @@ class Scheduler(
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
                 return_indexer_topk=recv_req.return_indexer_topk,
+                # 模型的结束 Token ID
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 bootstrap_host=recv_req.bootstrap_host,
                 bootstrap_port=recv_req.bootstrap_port,
@@ -3508,7 +3680,9 @@ class Scheduler(
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
                 kv_hints=recv_req.kv_hints,
+                # 模型词表大小
                 vocab_size=self.model_config.token_id_vocab_size,
+                # 请求优先级
                 priority=recv_req.priority,
                 metrics_collector=(
                     self.metrics_collector
@@ -3520,11 +3694,13 @@ class Scheduler(
                 cache_salt=recv_req.cache_salt,
                 http_worker_ipc=recv_req.http_worker_ipc,
                 dllm_config=self.dllm_config,
+                # 请求各阶段的时间统计
                 time_stats=recv_req.time_stats,
                 multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,
                 token_indices_to_pool=recv_req.token_indices_to_pool,
                 filler_seed=recv_req.filler_seed,
             )
+            # 给请求绑定 Tokenizer
             req.tokenizer = self.tokenizer
 
             if radix_native_session:
@@ -3578,6 +3754,7 @@ class Scheduler(
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
             if isinstance(req.finished_reason, FINISH_ABORT):
+                # 初始化请求允许生成的最大 Token 数量
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
                 return
@@ -3772,30 +3949,43 @@ class Scheduler(
         # Validate prompt length
         error_msg = validate_input_length(
             req,
-            self.max_req_input_len,
-            get_serving().allow_auto_truncate,
-            self._embedding_preserve_last_token_id,
-            is_multimodal=recv_req.mm_inputs is not None,
+            self.max_req_input_len, # 系统允许的最大请求输入长度
+            get_serving().allow_auto_truncate, # 是否允许自动截断
+            self._embedding_preserve_last_token_id, # Embedding 相关的末尾 Token 保留参数
+            is_multimodal=recv_req.mm_inputs is not None, # 是否为多模态请求
         )
         if error_msg:
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
 
+        # 如果用户不要求返回 Logprob
+        # 则忽略 logprob_start_len 参数
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored
             recv_req.logprob_start_len = -1
-
+        """
+        Logprob 就是 Token 概率的对数：
+        \[
+        \operatorname{logprob}(x)=\ln P(x)
+        \]
+        """
         if recv_req.logprob_start_len == -1:
+            # 如果需要返回 Logprob，
+            # 且没有指定需要计算概率的 Token ID
             if recv_req.return_logprob and recv_req.token_ids_logprob is None:
                 # If logprob is required but neither token_ids_logprob nor logprob_start_len is
                 # set, return the logprobs for output tokens by default
+                # 默认从输入序列末尾开始，
+                # 返回生成 Token 的 Logprob
                 req.logprob_start_len = len(req.origin_input_ids)
             elif req.is_prefill_only:
                 # For prefill-only requests with logprob_start_len == -1, set logprob_start_len
                 # beyond input sequence to skip input logprob computation entirely
+                # 跳过输入 Token 的 Logprob 计算
                 req.logprob_start_len = len(req.origin_input_ids)
             else:
+                # 使用用户指定的位置
                 # If return_logprob is False, only the last token requires logprob computation
                 req.logprob_start_len = -1
         else:
@@ -3855,7 +4045,7 @@ class Scheduler(
                 req.set_finish_with_abort(error_msg)
                 self._add_request_to_queue(req)
                 return
-
+        # 绑定 PP 到达时的预取相关信息
         self._bind_pp_arrival_prefetch(req, recv_req)
 
         # Expected here too: the grammar queue holds it before it is queued.
