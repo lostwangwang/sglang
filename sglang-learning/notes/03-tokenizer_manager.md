@@ -1,5 +1,28 @@
 # Tokenizer Manager
 
+tokenizer_manager.py是从server_chat.py中进入的。
+
+```python
+ async def _handle_non_streaming_request(
+        self,
+        adapted_request: GenerateReqInput,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+    ) -> ChatCompletionResponse | ErrorResponse | Response:
+        """Handle non-streaming chat completion request"""
+        wire = self.chat_wire.new_response(request, created=int(time.time()))
+        # tokenizer_manager的入口
+        response = await self._chat_completion_response(
+            adapted_request, request, raw_request, wire=wire
+        )
+```
+
+搜索代码
+
+```shell
+rg -F 'ret = await self.tokenizer_manager.generate_request('
+```
+
 > sglang/python/sglang/srt/managers/tokenizer_manager.py
 
 | ---学习顺序-- | --函数或搜索关键词--          | --主要作用--            |
@@ -75,3 +98,7 @@ async def generate_request(self, obj, request=None):
     async for response in self._wait_one_response(...):
         yield response
 ```
+
+### \_init_req_state
+
+### \_tokenizer_one_request

@@ -879,8 +879,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
+        """
+        Tokenizer Manager 真正向 Scheduler 发送请求的入口
+        """
+        # 如果当前Tokenizer配置了IPC名称
         if self.tokenizer_ipc_name is not None:
+            # 为请求附加当前HTTP Worker的IPC标识
+            # 便于后续识别请求来源及进行结果路由
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        # 通过Socket将请求发送给Scheduler
+        # 根据Socket类型及sock_send的实现
+        # 可能返回异步Future，也可能返回None
         return sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
@@ -1104,8 +1113,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # 启动后台处理循环
         self.auto_create_handle_loop()
 
-        # Normalize the request
+        # 请求规范化
         obj.normalize_batch_and_arguments()
+
+        
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -1316,27 +1327,65 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
     ):
+        """
+        它的作用不仅是分词，还包括输入类型判断、Token IDs 复用、多模态数据处理、请求合法性校验，以及构建 Scheduler 所需要的请求对象。
+        对单个请求进行 Tokenization 和输入预处理。
+
+        支持的输入类型：
+        1. 原始文本（text）
+        2. 已经分词的 Token IDs（input_ids）
+        3. 直接传入的 Embedding（input_embeds）
+        4. 多模态输入（image / video / audio）
+
+        最终构建可以发送给 Scheduler 的 Tokenized Request。
+        """
         """Tokenize one request."""
         # Tokenize
+        # 第一部分: 始化变量与判断请求类型
+        # #保存用户直接传入的 Embedding
         input_embeds = None
         input_text = obj.text
+        # # Token 类型标识，常用于区分不同文本片段
+        # 普通 Qwen3 文本生成通常不需要
         token_type_ids = None
+        # 判断请求是否包含图片、视频、音频等多模态输入
         contains_mm_input = obj.contains_mm_input()
+        # 判断是否为 Cross-Encoder 类型的 Embedding 请求
+        # 例如用于 Query-Document 相关性打分的 Reranker
+
+        
         is_cross_encoder_request = (
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
+
+        # ==================================================
+        # 第二部分：根据输入类型获取 Token IDs
+        # 这是当前纯文本推理需要重点学习的部分
+        # ==================================================
+        # 情况一: 用户直接传入Embedding
         if obj.input_embeds is not None:
+            # # Radix Cache 通常基于 Token 序列识别可复用前缀
+            # 直接传入 Embedding 时，Token IDs 不一定能唯一
+            # 表示实际的模型输入，因此这里禁止同时使用 Radix Cache
             if not get_memory().disable_radix_cache:
                 raise ValueError(
                     "input_embeds is provided while disable_radix_cache is False. "
                     "Please add `--disable-radix-cache` when you launch the server "
                     "if you want to use input_embeds as inputs."
                 )
+            # 保存用户传入的 Embedding 和 Token IDs
             input_embeds = obj.input_embeds
             input_ids = obj.input_ids
+        # 情况二：请求已经包含 Token IDs
+        # 直接复用，不需要再次进行文本分词
         elif obj.input_ids is not None:
             input_ids = obj.input_ids
+
+        # 情况三：没有 Embedding，也没有 Token IDs
+        # 需要处理原始文本
         else:
+            # 如果启动 Engine 时跳过了 Tokenizer 初始化，
+            # 则无法直接处理原始文本
             if self.tokenizer is None:
                 raise ValueError(
                     "The engine initialized with skip_tokenizer_init=True cannot "
@@ -1346,6 +1395,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             # Avoid tokenizing a raw multimodal prompt when the processor will
             # expand its placeholders and replace input_ids below.
+            # # 如果多模态处理器能够根据原始 Prompt 生成 Token IDs，
+            # 就不在这里提前进行分词。
+            #
+            # 因为多模态处理器可能需要展开图片、音频等占位符，
+            # 并重新生成完整的 Token IDs。
             if (
                 self.mm_processor
                 and contains_mm_input
@@ -1358,14 +1412,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.
             # The multimodal processor will provide input_ids later.
+            # 纯音频请求可能没有文本输入，例如 Whisper。
+            # 此处先使用空列表作为占位符，
+            # 后续由多模态处理器提供实际的 Token IDs。
             elif not input_text and self.mm_processor and contains_mm_input:
                 # Use empty placeholder - multimodal processor will override
                 input_ids = []
             else:
+                # 普通文本分词路径
                 input_ids, token_type_ids = await self._tokenize_texts(
                     input_text, is_cross_encoder_request
                 )
 
+         # ==================================================
+        # 第三部分：多模态输入合法性检查
+        # 当前学习纯文本推理时可以暂时跳过
+        # ==================================================
+
+        # 如果请求包含多模态数据，但服务只加载了语言模型，
+        # 没有加载对应的多模态 Encoder，则拒绝该请求。
         if contains_mm_input and get_disagg().language_model_only:
             raise ValueError(
                 "Multimodal inputs are not supported when --language-model-only "
@@ -1378,10 +1443,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # cannot process audio (no audio token, e.g. GLM-5.3-Flash) or
         # define their audio config differently (e.g. Phi-4 MM) are not
         # affected.
+        # # 获取 Hugging Face 模型配置
         hf_config = self.model_config.hf_config
+        # 判断多模态处理器是否声明了音频 Token
+        # 使用嵌套 getattr 避免对象或属性不存在时报错
         declares_audio = getattr(
             getattr(self.mm_processor, "mm_tokens", None), "audio_token", None
         )
+        # 提前拒绝音频编码器被明确禁用的模型的音频请求，
+        # 避免非法请求进入 Scheduler 后导致运行异常。
         if (
             has_valid_data(obj.audio_data)
             and declares_audio
@@ -1391,29 +1461,52 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 f"Audio inputs are not supported by {self.served_model_name}"
             )
+        # ==================================================
+        # 第四部分：判断是否需要运行多模态处理器
+        # ==================================================
+
+        # 判断当前模型是否为 MossVL
+        # 该模型存在需要特殊处理的路径
 
         is_mossvl = (
             "MossVLForConditionalGeneration"
             in self.model_config.hf_config.architectures
         )
+
+        # 满足以下条件时运行多模态处理器：
+        # 1. 多模态处理器已经初始化
+        # 2. 请求包含多模态输入，或者模型属于 MossVL
         should_run_mm_processor = self.mm_processor is not None and (
             contains_mm_input or is_mossvl
         )
 
+        # ==================================================
+        # 第五部分：处理多模态数据
+        # 普通 Qwen3-0.6B 文本请求不会进入该分支
+        # ==================================================
         if should_run_mm_processor:
+            # 将单张图片统一转换为列表格式
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
+
+            # 将单个视频统一转换为列表格式
             if obj.video_data is not None and not isinstance(obj.video_data, list):
                 obj.video_data = [obj.video_data]
+            # 将单个音频统一转换为列表格式
             if obj.audio_data is not None and not isinstance(obj.audio_data, list):
                 obj.audio_data = [obj.audio_data]
             if contains_mm_input:
+                # 检查多模态输入数量等限制
                 self._validate_mm_limits(obj)
                 # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
                 # has no such attribute.
+                # 生成请求支持 mm_content_hashes 字段，
+                # Embedding 请求没有该字段
                 if isinstance(obj, GenerateReqInput):
+                    # 规范化多模态内容的哈希相关信息
                     self._normalize_mm_content_hashes(obj)
 
+            # 初始化多模态处理结果
             mm_inputs = None
             mm_processor_input = (
                 input_ids
@@ -1488,10 +1581,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             mm_inputs = None
 
+        # ==================================================
+        # 第六部分：请求合法性校验
+        # 当前需要重点关注
+        # ==================================================
+
+        # 如果已经获得多模态处理结果，
+        # 或者生成请求仍需要等待多模态输入，
+        # 则将当前请求标记为多模态请求
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
+        # 对处理后的请求进行合法性校验
+        # 例如输入长度、模型上下文限制等，
+        # 具体检查内容需要进入该函数确认。
         self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        # ==================================================
+        # 第七部分：构建 Tokenized Request
+        # 当前需要重点关注
+        # ==================================================
+
+        # 将原始请求、文本、Token IDs、Embedding、
+        # 多模态处理结果和 Token 类型标识封装为新的请求对象。
+        #
+        # 后续 generate_request() 会将该对象发送给 Scheduler。
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -2181,6 +2294,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ):
+        """
+        这个 _send_one_request() 函数是 Tokenizer Manager 向 Scheduler 发送请求的关键入口。
+        """
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
@@ -2540,8 +2656,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Dispatch can yield until after a terminal response removes this RID.
         # Callers retain the original state so completion or RID reuse is safe.
+        # 如果调用方没有传入请求状态，
+        # 就根据请求 ID 从 rid_to_state 字典中获取
         if state is None:
             state = self.rid_to_state[obj.rid]
+        # 判断是否存在已经取消、但尚未发送的请求
         if (
             state.abort_sent
             and not state.dispatched
@@ -2549,6 +2668,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             # Skipped by _skip_dispatch_if_aborted. Finish it here, once the
             # waiter holds its state, as the scheduler finishes a queued abort.
+            # 请求在发送之前就已经被取消，
+            # 因此 Scheduler 不会正常处理这个请求。
+            # 由 Tokenizer Manager 在这里处理取消逻辑。
             self._handle_abort_req(AbortReq(rid=obj.rid))
         return self._stream_one_response(obj=obj, state=state, request=request)
 
@@ -2564,6 +2686,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         next_disconnect_poll = 0.0
         while True:
             try:
+                # 1. 异步等待后台通知
                 if request is None:
                     # Engine requests have no HTTP client to poll for disconnects.
                     await state.event.wait()
@@ -4713,6 +4836,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         """
         Initialize the request state for a new request.
+        为每一个新进入 Tokenizer Manager 的请求创建一个请求状态对象（ReqState），并通过 Request ID 将它注册到 rid_to_state 中。
         """
         created_time = obj.received_time
 
@@ -4750,8 +4874,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 raise ValueError(f"Duplicate request ID detected: {rid}")
             rids.add(rid)
 
+        # 创建ReqState对象并注册到rid_to_state中
         new_states = {}
         for rid, sub_obj, bootstrap_room in items:
+            # 为当前请求创建时间统计对象。
             time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
             state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
             if self.enable_trace:

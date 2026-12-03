@@ -3044,10 +3044,21 @@ def msgpack_decode(data: bytes) -> Any:
 
 
 def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
-    """Return enqueue completion for async sockets; sync sockets return None."""
+    """
+    Return enqueue completion for async sockets; sync sockets return None.
+    通过ZeroMQ Socket发送Python对象
+    对于异步 Socket，返回表示消息入队完成的异步对象；
+    对于同步 Socket，返回 None。
+    """
+    # 判断是否启用 Pickle 序列化方式
     if _USE_PICKLE_IPC:
+        # send_pyobj 内部完成 Python 对象的 Pickle 序列化，
+        # 然后通过 ZeroMQ Socket 发送序列化后的数据。
         return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
+    # 如果没有启用 Pickle，则使用 MessagePack 编码。
+    # 先将 Python 对象转换为二进制数据，
+    # 再通过 socket.send() 发送。
     return socket.send(msgpack_encode(obj), flags=flags)
 
 

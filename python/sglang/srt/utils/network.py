@@ -25,17 +25,44 @@ _zmq_authenticators_lock = threading.Lock()
 
 
 async def await_zmq_send(future, on_sent, *, require_future: bool = False):
-    """Transfer request ownership even if cancellation follows successful enqueue."""
+    """
+    Transfer request ownership even if cancellation follows successful enqueue.
+    等待 ZeroMQ 消息发送入队。
+
+    即使发送成功后协程被取消，
+    也要正确转移请求资源的所有权。
+    """
+    # 判断发送操作的返回值是否为 Future
+    # 异步 ZeroMQ Socket 通常会返回 Future
     if asyncio.isfuture(future):
         try:
+            # 等待消息成功入队
+            # 等待期间可以让出 Event Loop，
+            # 允许其他协程继续执行
             await future
         finally:
+            # 即使等待过程中发生异常或协程被取消，
+            # 也需要检查 Future 的最终状态
+            # future.done(): future 已完成
+            # not future.cancelled(): future 未被取消
+            # future.exception() is None: 没有发生异常
             if future.done() and not future.cancelled() and future.exception() is None:
+                # 消息成功入队，执行发送完成回调
+                # 将请求标记为已发送，并转移资源所有权
                 on_sent()
     else:
         # A wrapper may have lost an already-queued send's Future. Keep its
         # resources receiver-owned even when reporting the broken contract.
+        # 同步 Socket 通常返回 None
+        #
+        # 也可能是某个包装函数已经发送了消息，
+        # 但是错误地丢失了原本应该返回的 Future。
+        #
+        # 此时采取保守策略，将资源视为接收方所有，
+        # 避免发送方错误地释放接收方仍需使用的资源
         on_sent()
+        # 如果调用方明确要求必须返回 Future，
+        # 但实际没有返回 Future，则报告接口契约错误
         if require_future:
             raise TypeError("Async scheduler dispatch must return its enqueue Future")
 

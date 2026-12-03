@@ -187,7 +187,7 @@ curl -s http://localhost:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen/Qwen3-0.6B",
-    "messages": [{"role": "user", "content": "用一句话介绍一下你自己。"}],
+    "messages": [{"role": "user", "content": "你好"}],
     "chat_template_kwargs": {
         "enable_thinking": false
     },
@@ -251,3 +251,8 @@ for concurrency in [1, 2, 4, 8]:
 ## 7. 目前还不理解的问题
 
 ## 8. 后续需要通过 GPU 验证的内容
+
+引用:
+https://zhuanlan.zhihu.com/p/17186885141
+https://zhuanlan.zhihu.com/p/18285771025
+https://zhuanlan.zhihu.com/p/1890082781461207006

@@ -2183,6 +2183,8 @@ class Scheduler(
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
             # not PyTorch MPS streams.
+            # MLX使用mx.async_eval进行CPU/GPU重叠，而不是PyTorch MPS流。
+            # 启动Scheduler时间统计
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
             return
@@ -2237,6 +2239,7 @@ class Scheduler(
     def event_loop_normal(self):
         """A normal scheduler loop."""
         while True:
+            
             if self.gracefully_exit:
                 break
             self.increment_scheduler_iterations()
@@ -7404,18 +7407,29 @@ def dispatch_event_loop(scheduler: Scheduler):
 
 def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
+    # 重置两个调度功能开关
+    # 因为PD角色切换可能导致同一个Scheduler使用不同的循环
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
+
+    # 获取当前PD分离的模式
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
+    # 1. 普通部署: Prefill / Decode 不分离
     if disaggregation_mode == DisaggregationMode.NULL:
+        # 使用流水线并行（Pipeline Parallelism）
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp()
+
+        # MLX后端的重叠调度
         elif scheduler.enable_overlap_mlx:
             scheduler.event_loop_overlap_mlx()
+        # 通用重叠调度
         elif scheduler.enable_overlap:
             scheduler.event_loop_overlap()
+        # 普通调度
         else:
             scheduler.event_loop_normal()
+    # 2. PD分离: 当前Scheduler专门负责Prefill
     elif disaggregation_mode == DisaggregationMode.PREFILL:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_prefill()
@@ -7423,6 +7437,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
             scheduler.event_loop_overlap_disagg_prefill()
         else:
             scheduler.event_loop_normal_disagg_prefill()
+    # 3. PD分离: 当前Scheduler专门负责Decode
     elif disaggregation_mode == DisaggregationMode.DECODE:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_decode()
@@ -7551,9 +7566,11 @@ def run_scheduler_process(
     scheduler = None
     hit_exception = False
     try:
+        # 创建并初始化Scheduler
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
 
+        # 通知父进程Scheduler已完成初始化。
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
@@ -7562,6 +7579,7 @@ def run_scheduler_process(
             get_context().override("elastic_ep.joined", ep_join_mode=None)
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
+        # 启动 Scheduler 调度主循环
         scheduler.run_event_loop()
 
     except Exception:
